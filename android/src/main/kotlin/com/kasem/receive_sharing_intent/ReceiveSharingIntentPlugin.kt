@@ -34,10 +34,8 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
         EventChannel.StreamHandler, NewIntentListener {
 
     private var initialMedia: JSONArray? = null
-    private var latestMedia: JSONArray? = null
 
     private var initialText: String? = null
-    private var latestText: String? = null
 
     private var eventSinkMedia: EventChannel.EventSink? = null
     private var eventSinkText: EventChannel.EventSink? = null
@@ -84,9 +82,7 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
             "getInitialText" -> result.success(initialText)
             "reset" -> {
                 initialMedia = null
-                latestMedia = null
                 initialText = null
-                latestText = null
                 result.success(null)
             }
 
@@ -94,7 +90,21 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
         }
     }
 
-    private fun handleIntent(intent: Intent, initial: Boolean) {
+    private fun deliverMedia(value: JSONArray?) {
+        val sink = eventSinkMedia
+        initialText = null
+        initialMedia = if (sink == null) value else null
+        sink?.success(value?.toString())
+    }
+
+    private fun deliverText(value: String?) {
+        val sink = eventSinkText
+        initialMedia = null
+        initialText = if (sink == null) value else null
+        sink?.success(value)
+    }
+
+    private fun handleIntent(intent: Intent) {
         when {
             // Sharing or opening media (image, video, text, file)
             intent.type != null && (
@@ -103,18 +113,12 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
                             && intent.action == Intent.ACTION_SEND
                             || intent.action == Intent.ACTION_SEND_MULTIPLE) -> {
 
-                val value = getMediaUris(intent)
-                if (initial) initialMedia = value
-                latestMedia = value
-                eventSinkMedia?.success(latestMedia?.toString())
+                deliverMedia(getMediaUris(intent))
             }
 
             (intent.type == null || intent.type?.startsWith("text") == true)
                     && intent.action == Intent.ACTION_SEND -> { // Sharing text
-                val value = intent.getStringExtra(Intent.EXTRA_TEXT)
-                if (initial) initialText = value
-                latestText = value
-                eventSinkText?.success(latestText)
+                deliverText(intent.getStringExtra(Intent.EXTRA_TEXT))
             }
             // Opening URL
             intent.action == Intent.ACTION_VIEW -> {
@@ -123,9 +127,7 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
                                 .put("path", intent.dataString)
                                 .put("type", MediaType.URL.value))
                 )
-                if (initial) initialMedia = value
-                latestMedia = value
-                eventSinkMedia?.success(latestMedia?.toString())
+                deliverMedia(value)
             }
         }
     }
@@ -213,7 +215,7 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         this.binding = binding
         binding.addOnNewIntentListener(this)
-        handleIntent(binding.activity.intent, true)
+        handleIntent(binding.activity.intent)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
@@ -230,7 +232,7 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
     }
 
     override fun onNewIntent(intent: Intent): Boolean {
-        handleIntent(intent, false)
+        handleIntent(intent)
         return false
     }
 
