@@ -1,5 +1,6 @@
 package com.kasem.receive_sharing_intent
 
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -7,8 +8,10 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
 import android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
 import android.net.Uri
-import android.os.Parcelable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Parcelable
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -22,9 +25,9 @@ import io.flutter.plugin.common.PluginRegistry.NewIntentListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.net.URLConnection
 import java.util.UUID
+import java.util.concurrent.Executors
 
 private const val MESSAGES_CHANNEL = "receive_sharing_intent/messages"
 private const val EVENTS_CHANNEL_MEDIA = "receive_sharing_intent/events-media"
@@ -33,10 +36,14 @@ private const val EVENTS_CHANNEL_TEXT = "receive_sharing_intent/events-text"
 class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandler,
         EventChannel.StreamHandler, NewIntentListener {
 
-    private var initialMedia: JSONArray? = null
+    private companion object {
+        val worker = Executors.newSingleThreadExecutor()
+        const val THUMBNAIL_SIZE = 360
+        const val THUMBNAIL_QUALITY = 100
+    }
 
-    private var initialText: String? = null
-
+    private val main = Handler(Looper.getMainLooper())
+    private var inbox = ShareInbox()
     private var eventSinkMedia: EventChannel.EventSink? = null
     private var eventSinkText: EventChannel.EventSink? = null
 
@@ -60,6 +67,10 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        eventSinkMedia = null
+        eventSinkText = null
+        inbox.close()
+        inbox = ShareInbox()
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
@@ -78,137 +89,149 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
 
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
-            "getInitialMedia" -> result.success(initialMedia?.toString())
-            "getInitialText" -> result.success(initialText)
+            "getInitialMedia" -> inbox.read(ShareInbox.Kind.MEDIA, result::success)
+            "getInitialText" -> inbox.read(ShareInbox.Kind.TEXT, result::success)
             "reset" -> {
-                initialMedia = null
-                initialText = null
+                inbox.reset()
                 result.success(null)
             }
-
             else -> result.notImplemented()
         }
     }
 
-    private fun deliverMedia(value: JSONArray?) {
-        val sink = eventSinkMedia
-        initialText = null
-        initialMedia = if (sink == null) value else null
-        sink?.success(value?.toString())
-    }
-
-    private fun deliverText(value: String?) {
-        val sink = eventSinkText
-        initialMedia = null
-        initialText = if (sink == null) value else null
-        sink?.success(value)
+    private fun sink(kind: ShareInbox.Kind) = when (kind) {
+        ShareInbox.Kind.MEDIA -> eventSinkMedia
+        ShareInbox.Kind.TEXT -> eventSinkText
     }
 
     private fun handleIntent(intent: Intent) {
-        when {
-            // Sharing or opening media (image, video, text, file)
-            intent.type != null && (
-                    intent.action == Intent.ACTION_VIEW
-                            || (intent.type?.startsWith("text") != true)
-                            && intent.action == Intent.ACTION_SEND
-                            || intent.action == Intent.ACTION_SEND_MULTIPLE) -> {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE &&
+            action != Intent.ACTION_VIEW) return
 
-                deliverMedia(getMediaUris(intent))
+        val snapshot = Intent(intent)
+        val kind = try {
+            if (action == Intent.ACTION_SEND && (
+                    !snapshot.hasExtra(Intent.EXTRA_STREAM) ||
+                        hasTextWithoutStream(snapshot.parcelable<Uri>(Intent.EXTRA_STREAM), readText(snapshot))
+                    )) {
+                ShareInbox.Kind.TEXT
+            } else {
+                ShareInbox.Kind.MEDIA
             }
-
-            (intent.type == null || intent.type?.startsWith("text") == true)
-                    && intent.action == Intent.ACTION_SEND -> { // Sharing text
-                deliverText(intent.getStringExtra(Intent.EXTRA_TEXT))
-            }
-            // Opening URL
-            intent.action == Intent.ACTION_VIEW -> {
-                val value = JSONArray(
-                        listOf(JSONObject()
-                                .put("path", intent.dataString)
-                                .put("type", MediaType.URL.value))
-                )
-                deliverMedia(value)
-            }
+        } catch (_: Exception) {
+            ShareInbox.Kind.MEDIA
         }
-    }
-
-    private fun getMediaUris(intent: Intent?): JSONArray? {
-        if (intent == null) return null
-
-        return when (intent.action) {
-            Intent.ACTION_VIEW -> {
-                val uri = intent.data
-                toJsonObject(uri, null, intent.type)?.let { JSONArray(listOf(it)) }
-            }
-
-            Intent.ACTION_SEND -> {
-                val uri = intent.parcelable<Uri>(Intent.EXTRA_STREAM)
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                toJsonObject(uri, text, intent.type)?.let { JSONArray(listOf(it)) }
-            }
-
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val uris = intent.parcelableArrayList<Uri>(Intent.EXTRA_STREAM)
-                val mimeTypes = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)
-
-                uris?.mapIndexedNotNull { index, uri ->
-                    toJsonObject(uri, null, mimeTypes?.getOrNull(index))
-                }?.let { JSONArray(it) }
-            }
-
-            else -> null
+        val owner = inbox
+        val ticket = owner.begin(kind, sink(kind) != null)
+        val context = applicationContext
+        if (kind == ShareInbox.Kind.TEXT && !ticket.streaming) {
+            owner.complete(ticket, readText(snapshot), null) {}
+            return
         }
-    }
-
-    // content can only be uri or string
-    private fun toJsonObject(uri: Uri?, text: String?, mimeType: String?): JSONObject? {
-        val path = uri?.let { FileDirectory.getAbsolutePath(applicationContext, it) }
-        val mType = mimeType ?: path?.let { URLConnection.guessContentTypeFromName(path) }
-        val type = MediaType.fromMimeType(mType)
-        val (thumbnail, duration) = path?.let { getThumbnailAndDuration(path, type) }
-                ?: Pair(null, null)
-        return JSONObject()
-                .put("path", path ?: text)
-                .put("type", type.value)
-                .put("mimeType", mType)
-                .put("thumbnail", thumbnail)
-                .put("duration", duration)
-    }
-
-    // Get video thumbnail and duration.
-    private fun getThumbnailAndDuration(path: String, type: MediaType): Pair<String?, Long?> {
-        if (type != MediaType.VIDEO) return Pair(null, null) // get thumbnail and duration for video only
-        val retriever = MediaMetadataRetriever()
-        retriever.setDataSource(path)
-        val duration = retriever.extractMetadata(METADATA_KEY_DURATION)?.toLongOrNull()
-        val bitmap = retriever.getScaledFrameAtTime(-1, OPTION_CLOSEST_SYNC, 360, 360)
-        retriever.release()
-        if (bitmap == null) return Pair(null, null)
-        // 원본 표시 이름이 같아도 이전 공유의 썸네일을 덮어쓰지 않는다. host 앱은
-        // 이 고유 경로를 공유 session 종료 시 원본 cache와 함께 안전하게 정리한다.
-        val targetFile = File(
-                applicationContext.cacheDir,
-                "bfshare-${UUID.randomUUID()}-thumbnail-${File(path).name}.png"
-        )
-        FileOutputStream(targetFile).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        bitmap.recycle()
-        return Pair(targetFile.path, duration)
-    }
-
-    enum class MediaType(val value: String) {
-        IMAGE("image"), VIDEO("video"), TEXT("text"), FILE("file"), URL("url");
-
-        companion object {
-            fun fromMimeType(mimeType: String?): MediaType {
-                return when {
-                    mimeType?.startsWith("image") == true -> IMAGE
-                    mimeType?.startsWith("video") == true -> VIDEO
-                    mimeType?.startsWith("text") == true -> TEXT
-                    else -> FILE
+        worker.execute {
+            val copies = mutableListOf<File>()
+            val value = if (kind == ShareInbox.Kind.TEXT) {
+                readText(snapshot)
+            } else try {
+                encode(readMedia(context, snapshot, copies))
+            } catch (_: Exception) {
+                copies.forEach { it.delete() }
+                copies.clear()
+                encode(collectShares(listOf(null), readText(snapshot), false) { _, _ -> null })
+            }
+            main.post {
+                val receiver = if (owner === inbox) sink(kind) else null
+                owner.complete(ticket, value, receiver?.let { it::success }) {
+                    worker.execute { copies.forEach { it.delete() } }
                 }
             }
+        }
+    }
+
+    private fun readText(intent: Intent): String = try {
+        intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun readMedia(context: Context, intent: Intent, copies: MutableList<File>): List<ShareItem> {
+        val view = intent.action == Intent.ACTION_VIEW
+        if (view && (intent.type == null || intent.data?.scheme in listOf("http", "https"))) {
+            return listOfNotNull(intent.dataString?.let { ShareItem(it, ShareItem.URL) })
+        }
+        val streams: List<Uri?> = when (intent.action) {
+            Intent.ACTION_VIEW -> listOf(intent.data)
+            Intent.ACTION_SEND_MULTIPLE -> intent.parcelableArrayList<Uri>(Intent.EXTRA_STREAM).orEmpty()
+            else -> listOf(intent.parcelable<Uri>(Intent.EXTRA_STREAM))
+        }
+        val types = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)
+        val caption = if (view) null else readText(intent)
+        val photos = ShareItem.streamType(intent.type) == ShareItem.IMAGE
+        return collectShares(streams, caption, photos) { uri, index ->
+            if (uri == null) return@collectShares null
+            val path = FileDirectory.getAbsolutePath(context, uri) ?: return@collectShares null
+            if (uri.scheme == ContentResolver.SCHEME_CONTENT) copies.add(File(path))
+            val resolved = try {
+                context.contentResolver.getType(uri)
+            } catch (_: Exception) {
+                null
+            }
+            val mime = resolved ?: types?.getOrNull(index) ?: URLConnection.guessContentTypeFromName(path)
+                ?: intent.type
+            val type = ShareItem.streamType(mime)
+            val (thumbnail, duration) = if (type == ShareItem.VIDEO) {
+                getThumbnailAndDuration(context, path)
+            } else null to null
+            if (thumbnail != null) copies.add(File(thumbnail))
+            ShareItem(path, type, mime, thumbnail, duration)
+        }
+    }
+
+    private fun encode(items: List<ShareItem>): String {
+        val result = JSONArray()
+        for (item in items) {
+            result.put(JSONObject()
+                .put("path", item.path)
+                .put("type", item.type)
+                .put("mimeType", item.mimeType)
+                .put("thumbnail", item.thumbnail)
+                .put("duration", item.duration))
+        }
+        return result.toString()
+    }
+
+    private fun getThumbnailAndDuration(context: Context, path: String): Pair<String?, Long?> {
+        var duration: Long? = null
+        var bitmap: Bitmap? = null
+        try {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(path)
+                duration = retriever.extractMetadata(METADATA_KEY_DURATION)?.toLongOrNull()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    bitmap = retriever.getScaledFrameAtTime(
+                        -1, OPTION_CLOSEST_SYNC, THUMBNAIL_SIZE, THUMBNAIL_SIZE
+                    )
+                }
+            } finally {
+                retriever.release()
+            }
+            val frame = bitmap ?: return null to duration
+            val targetFile = File(
+                context.cacheDir,
+                "bfshare-${UUID.randomUUID()}-thumbnail-${File(path).name}.png"
+            )
+            val thumbnail = writeCacheFile(targetFile) { output ->
+                frame.compress(Bitmap.CompressFormat.PNG, THUMBNAIL_QUALITY, output)
+            }
+            return thumbnail to duration
+        } catch (_: Exception) {
+            // Optional metadata must not drop a readable video.
+            return null to duration
+        } finally {
+            bitmap?.recycle()
         }
     }
 
