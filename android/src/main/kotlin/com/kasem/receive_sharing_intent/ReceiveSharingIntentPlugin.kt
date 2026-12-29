@@ -44,6 +44,8 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
 
     private val main = Handler(Looper.getMainLooper())
     private var inbox = ShareInbox()
+    // Shares whose files are still being copied. Accessed on the main thread.
+    private var copying = 0
     private var eventSinkMedia: EventChannel.EventSink? = null
     private var eventSinkText: EventChannel.EventSink? = null
 
@@ -125,16 +127,17 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
         }
         val owner = inbox
         val ticket = owner.begin(kind, sink(kind) != null)
-        val context = applicationContext
-        if (kind == ShareInbox.Kind.TEXT && !ticket.streaming) {
-            owner.complete(ticket, readText(snapshot), null) {}
+        val ready = if (kind == ShareInbox.Kind.TEXT) readText(snapshot) else readLink(snapshot)?.let(::encode)
+        // Nothing to copy: deliver now, unless a stream still owes an earlier share.
+        if (ready != null && (!ticket.streaming || copying == 0)) {
+            owner.complete(ticket, ready, sink(kind)?.let { it::success }) {}
             return
         }
+        val context = applicationContext
+        copying++
         worker.execute {
             val copies = mutableListOf<File>()
-            val value = if (kind == ShareInbox.Kind.TEXT) {
-                readText(snapshot)
-            } else try {
+            val value = ready ?: try {
                 encode(readMedia(context, snapshot, copies))
             } catch (_: Exception) {
                 copies.forEach { it.delete() }
@@ -142,6 +145,7 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
                 encode(collectShares(listOf(null), readText(snapshot), false) { _, _ -> null })
             }
             main.post {
+                copying--
                 val receiver = if (owner === inbox) sink(kind) else null
                 owner.complete(ticket, value, receiver?.let { it::success }) {
                     worker.execute { copies.forEach { it.delete() } }
@@ -156,18 +160,21 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
         ""
     }
 
+    // Null when the intent points at files that have to be copied.
+    private fun readLink(intent: Intent): List<ShareItem>? {
+        if (intent.action != Intent.ACTION_VIEW) return null
+        if (intent.type != null && intent.data?.scheme !in listOf("http", "https")) return null
+        return listOfNotNull(intent.dataString?.let { ShareItem(it, ShareItem.URL) })
+    }
+
     private fun readMedia(context: Context, intent: Intent, copies: MutableList<File>): List<ShareItem> {
-        val view = intent.action == Intent.ACTION_VIEW
-        if (view && (intent.type == null || intent.data?.scheme in listOf("http", "https"))) {
-            return listOfNotNull(intent.dataString?.let { ShareItem(it, ShareItem.URL) })
-        }
         val streams: List<Uri?> = when (intent.action) {
             Intent.ACTION_VIEW -> listOf(intent.data)
             Intent.ACTION_SEND_MULTIPLE -> intent.parcelableArrayList<Uri>(Intent.EXTRA_STREAM).orEmpty()
             else -> listOf(intent.parcelable<Uri>(Intent.EXTRA_STREAM))
         }
         val types = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)
-        val caption = if (view) null else readText(intent)
+        val caption = if (intent.action == Intent.ACTION_VIEW) null else readText(intent)
         val photos = ShareItem.streamType(intent.type) == ShareItem.IMAGE
         return collectShares(streams, caption, photos) { uri, index ->
             if (uri == null) return@collectShares null
