@@ -14,6 +14,16 @@ class ShareBatchTest {
         assertEquals(ShareItem.VIDEO, ShareItem.streamType("video/mp4"))
     }
 
+    @Test fun nullStreamIsTextOnlyWhenTextIsPresent() {
+        val caption = "caption"
+        assertTrue(hasTextWithoutStream(null, caption))
+        assertFalse(hasTextWithoutStream("stream", caption))
+        assertFalse(hasTextWithoutStream(null, ""))
+        assertFalse(hasTextWithoutStream(null, null))
+        val missing = collectShares(listOf(null), null, false) { _, _ -> null }
+        assertEquals(ShareItem("1", ShareItem.TEXT, MISSING_ITEMS), missing.single())
+    }
+
     @Test fun captionIsPreservedExactlyOnceAfterStreams() {
         val caption = "  first\nsecond  "
         for (paths in listOf(listOf("a"), listOf("a", "b", "a"))) {

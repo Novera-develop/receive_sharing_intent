@@ -112,7 +112,10 @@ class ReceiveSharingIntentPlugin : FlutterPlugin, ActivityAware, MethodCallHandl
 
         val snapshot = Intent(intent)
         val kind = try {
-            if (action == Intent.ACTION_SEND && !snapshot.hasExtra(Intent.EXTRA_STREAM)) {
+            if (action == Intent.ACTION_SEND && (
+                    !snapshot.hasExtra(Intent.EXTRA_STREAM) ||
+                        hasTextWithoutStream(snapshot.parcelable<Uri>(Intent.EXTRA_STREAM), readText(snapshot))
+                    )) {
                 ShareInbox.Kind.TEXT
             } else {
                 ShareInbox.Kind.MEDIA

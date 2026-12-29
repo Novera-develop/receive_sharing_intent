@@ -28,6 +28,9 @@ internal data class ShareItem(
     }
 }
 
+internal fun hasTextWithoutStream(stream: Any?, text: String?): Boolean =
+    stream == null && !text.isNullOrEmpty()
+
 internal fun <T> collectShares(
     streams: List<T>,
     caption: String?,
