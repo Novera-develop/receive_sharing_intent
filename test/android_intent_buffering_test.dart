@@ -4,36 +4,29 @@ import 'package:flutter_test/flutter_test.dart';
 
 const _pluginPath =
     'android/src/main/kotlin/com/kasem/receive_sharing_intent/ReceiveSharingIntentPlugin.kt';
-const _newIntent = 'handleIntent(intent)';
-const _files = 'deliverMedia(getMediaUris(intent))';
-const _url = 'deliverMedia(value)';
-const _text = 'deliverText(intent.getStringExtra(Intent.EXTRA_TEXT))';
-const _bufferMedia = 'initialMedia = if (sink == null) value else null';
-const _bufferText = 'initialText = if (sink == null) value else null';
 
 void main() {
-  test('Android buffers only the latest share without a matching listener', () {
+  test('Android reserves initial shares before dispatching work', () {
     final plugin = File(_pluginPath).readAsStringSync();
-    for (final call in [_newIntent, _files, _url, _text]) {
-      expect(plugin, contains(call));
-    }
+    expect(plugin, contains('Executors.newSingleThreadExecutor()'));
+    expect(plugin, contains('Handler(Looper.getMainLooper())'));
     expect(
       plugin,
       stringContainsInOrder([
-        'val sink = eventSinkMedia',
-        'initialText = null',
-        _bufferMedia,
-        'sink?.success(value?.toString())',
+        'Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY',
+        '!snapshot.hasExtra(Intent.EXTRA_STREAM)',
+        'owner.begin(kind, sink(kind) != null)',
+        'worker.execute {',
+        'readMedia(context, snapshot, copies)',
+        'main.post {',
+        'owner.complete(ticket, value',
       ]),
     );
     expect(
-      plugin,
-      stringContainsInOrder([
-        'val sink = eventSinkText',
-        'initialMedia = null',
-        _bufferText,
-        'sink?.success(value)',
-      ]),
-    );
+        plugin, contains('inbox.read(ShareInbox.Kind.MEDIA, result::success)'));
+    expect(
+        plugin, contains('inbox.read(ShareInbox.Kind.TEXT, result::success)'));
+    expect(plugin, contains('inbox.reset()'));
+    expect(plugin, contains('handleIntent(intent)'));
   });
 }
